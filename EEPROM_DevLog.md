@@ -1,21 +1,23 @@
-# AT24C32E EEPROM Driver Development Log
+# AT24C32E EEPROM Driver — Design & Implementation Log
 
-**Project:** TorTitan Energy Meter — STM32H750VBTx Firmware  
-**Sprint Scope:** Secondary Non-Volatile Storage Migration  
-**Duration:** May 2026  
-**Author:** Firmware Engineering Team
+**Platform:** STM32H750VBTx (Cortex-M7)  
+**Peripheral:** AT24C32E-SSHM-T — 32 Kbit I2C EEPROM  
+**Author:** Kshitij Vaze  
+**Date:** May 2026
 
 ---
 
 ## Executive Summary
 
-This development log chronicles the design, implementation, and integration of a HAL-based I2C EEPROM driver for the AT24C32E-SSHM-T, along with its full integration into the TorTitan non-volatile storage subsystem. The driver replaces the W25Q64FV SPI NOR flash as the secondary storage backend via a compile-time switch, achieving a drop-in replacement with zero changes to upstream callers.
+This document details my design and implementation of a HAL-based I2C EEPROM driver for the Microchip AT24C32E on an STM32H7 platform. The driver provides page-boundary-aware writes, acknowledge-polling for write-cycle completion, and a built-in hardware selftest — all in under 175 lines of C.
 
-**Key Deliverables:**
-- Complete AT24C32E HAL driver with page-boundary-aware writes
+I built this driver as a drop-in replacement for a W25Q64FV SPI NOR flash backend in a non-volatile storage subsystem. The migration was motivated by several factors: the AT24C32E offers 10× better write endurance (1M vs 100K cycles), eliminates the sector-erase-before-write requirement of NOR flash, reduces PCB footprint (SOIC-8 vs SOIC-16), and simplifies the BOM by reusing an existing I2C bus rather than requiring dedicated SPI lines.
+
+**What I built:**
+- Complete AT24C32E HAL driver with automatic page-boundary chunking
 - Four-stage hardware selftest validating byte, page, and boundary-crossing operations
-- Full nv_storage.c integration covering 5 write functions + 5 read functions
-- Compile-time feature toggle preserving 100% backward compatibility with original SPI flash path
+- Integration layer supporting 10 storage functions via compile-time backend selection
+- Compile-time feature toggle preserving 100% backward compatibility with the original SPI flash path
 
 ---
 
@@ -26,17 +28,17 @@ This development log chronicles the design, implementation, and integration of a
 | Parameter | Value | Engineering Implication |
 |-----------|-------|------------------------|
 | **Part Number** | AT24C32E-SSHM-T | SOIC-8 package, automotive-grade temperature range |
-| **Capacity** | 4096 bytes (32 Kbit) | Sufficient for 5 data domains with dual-copy redundancy |
-| **Page Size** | 32 bytes | Writes crossing this boundary require chunking |
-| **Write Cycle** | 5 ms typical, 10 ms maximum | Requires acknowledge-polling between writes |
-| **Endurance** | 1,000,000 cycles | 10× higher than typical NOR flash sectors |
+| **Capacity** | 4096 bytes (32 Kbit) | Sufficient for 5 data domains with dual-copy redundancy (71% utilization) |
+| **Page Size** | 32 bytes | Writes crossing this boundary wrap within the page, corrupting data — requires chunking |
+| **Write Cycle** | 5 ms typical, 10 ms maximum | Requires acknowledge-polling between writes; device NACKs during internal write |
+| **Endurance** | 1,000,000 cycles | 10× higher than typical NOR flash sectors; critical for frequently-updated energy counters |
 | **I2C Speed** | Up to 400 kHz (Fast Mode) | Must not exceed — device hangs at 1 MHz |
 | **7-bit Address** | 0x50 | Hardware-strapped via A0=A1=A2=GND |
 | **Memory Addressing** | 16-bit | Requires `I2C_MEMADD_SIZE_16BIT` in HAL calls |
 
 ### 1.2 MCU Interface Configuration
 
-The STM32H750VBTx interfaces with the EEPROM via I2C1, configured through STM32CubeMX:
+I configured the STM32H750VBTx to interface with the EEPROM via I2C1 using STM32CubeMX:
 
 ```
 Peripheral:        I2C1
@@ -46,7 +48,9 @@ Analog Filter:     Enabled
 Fast Mode Plus:    DISABLED (critical — see Bug #2 below)
 ```
 
-**Critical Discovery:** The initial CubeMX configuration enabled Fast Mode Plus at 1 MHz via `HAL_I2CEx_EnableFastModePlus()`. This exceeded the AT24C32E maximum clock rate, causing `HAL_I2C_Mem_Write` to fail and leave the bus in a permanent hung state. The firmware would lock in the HAL timeout loop, never returning. The fix required reconfiguring CubeMX to 400 kHz and regenerating `i2c.c`.
+**Critical Discovery:** The initial CubeMX configuration enabled Fast Mode Plus at 1 MHz via `HAL_I2CEx_EnableFastModePlus()`. This exceeded the AT24C32E maximum clock rate (400 kHz), causing `HAL_I2C_Mem_Write` to fail and leave the bus in a permanent hung state. The EEPROM would NACK every subsequent transaction, and the STM32 HAL I2C state machine entered `HAL_I2C_STATE_BUSY` with no recovery path short of a peripheral reset. The firmware would lock in the HAL timeout loop, never returning. The fix required reconfiguring CubeMX to 400 kHz and regenerating `i2c.c`.
+
+**Diagnostic Tip:** If the I2C bus appears "dead" after flashing new firmware, always check the configured clock speed against the slave device's maximum rated frequency. Logic analyzer captures will show the clock exceeding spec, but without one, the symptom is indistinguishable from a missing pull-up resistor.
 
 ---
 
@@ -77,7 +81,9 @@ The driver exposes six public functions, each following a deliberate design patt
 
 **Design Decision: Void Returns on Read/Write**
 
-The read and write functions return `void` rather than status codes. This mirrors the existing W25Q64 driver interface and simplifies the migration. Data integrity is enforced at a higher level via checksum validation in `nv_storage.c` — a failed write will produce an incorrect checksum on read, triggering the fallback chain.
+I chose `void` returns rather than status codes for the read/write functions. This keeps the API signature-compatible with the W25Q64 flash driver it replaces, enabling a seamless swap at the storage abstraction layer. Data integrity is instead enforced at a higher level via checksum validation — a failed write produces an incorrect checksum on read, triggering the fallback chain.
+
+**Trade-off Analysis:** Returning `HAL_StatusTypeDef` would allow callers to distinguish between communication failure and data corruption, but it would break API compatibility with the flash driver abstraction. The checksum-based approach provides end-to-end validation (detecting both write failures and bit-rot) at the cost of slightly delayed error detection — corruption is discovered at read time rather than write time. I accepted this trade-off because the system already implements a multi-copy fallback hierarchy that gracefully handles read-time corruption detection.
 
 ### 2.3 Page-Boundary Write Chunking
 
@@ -133,12 +139,14 @@ void AT24C32_WritePage(uint16_t address, uint8_t *data, uint16_t len)
 
 The driver exclusively uses `HAL_Delay()` for acknowledge-polling delays, not `osDelay()`. This is a deliberate choice:
 
-| Function | Underlying Timer | Scheduler Requirement |
-|----------|-----------------|----------------------|
-| `HAL_Delay()` | SysTick | Works before and after RTOS starts |
-| `osDelay()` | FreeRTOS kernel | **Crashes if called before `osKernelStart()`** |
+| Function | Underlying Timer | Scheduler Requirement | CPU Impact |
+|----------|-----------------|----------------------|------------|
+| `HAL_Delay()` | SysTick | Works before and after RTOS starts | Busy-wait (blocks all tasks) |
+| `osDelay()` | FreeRTOS kernel | **Crashes if called before `osKernelStart()`** | Yields CPU (cooperative) |
 
-This design allows the driver to be called from `main()` during early bring-up (before the scheduler runs) as well as from RTOS tasks. In production, the selftest runs inside `Em_task` after the scheduler starts, but the driver itself remains portable.
+This design allows the driver to be called from `main()` during early bring-up (before the scheduler runs) as well as from RTOS tasks. The selftest runs inside an RTOS task after the scheduler starts, but the driver itself remains portable to bare-metal contexts.
+
+**Future Improvement:** For RTOS builds where writes happen in a dedicated task, a wrapper could conditionally use `osDelay()` to avoid blocking higher-priority tasks during the 5–10 ms write cycle. However, since NV writes are infrequent (brownout events or parameter changes), the current busy-wait approach has negligible impact on real-time performance.
 
 ---
 
@@ -146,7 +154,7 @@ This design allows the driver to be called from `main()` during early bring-up (
 
 ### 3.1 Test Strategy
 
-The selftest validates all driver code paths using the last 128 bytes of EEPROM (`0x0F80–0x0FFF`) as a scratch area. This region is reserved and never used by production data storage, ensuring the test is non-destructive.
+The selftest validates all driver code paths using the last 128 bytes of EEPROM (`0x0F80–0x0FFF`) as a scratch area. I reserved this region exclusively for testing — it sits outside the application data map, ensuring the test is non-destructive.
 
 ### 3.2 Four-Stage Validation Suite
 
@@ -222,15 +230,14 @@ The `volatile` qualifier prevents compiler optimization from eliding the result,
 
 ### 4.1 Compile-Time Feature Toggle
 
-A single macro in `Device_SKU.h` controls the entire storage backend:
+I implemented the backend selection as a single preprocessor macro — the entire storage path switches at compile time with no runtime overhead:
 
 ```c
-/* Line 509 in Device_SKU.h */
 #define EEPROM_SECONDRY_MEMORY (1)   // Use AT24C32E I2C EEPROM
 // #define EEPROM_SECONDRY_MEMORY (0)   // Use W25Q64FV SPI Flash (original)
 ```
 
-**Spelling Note:** The macro uses `SECONDRY` (not `SECONDARY`). This intentionally matches the existing production macro naming convention.
+This approach means both code paths are always present in source but only one is compiled, enabling instant rollback during hardware bring-up.
 
 ### 4.2 Conditional Inclusion Pattern
 
@@ -426,7 +433,7 @@ HardFault_Handler
 
 **Symptom:** Calibration data not persisting to EEPROM after calibration routine completed.
 
-**Root Cause:** `EM_SaveConfigFlash_RtcBackup()` guarded `SPIF_WriteConfigData()` with `if (W25Q64_IsReady())`. With no SPI flash present, this always returned false, silently skipping the save.
+**Root Cause:** The save function guarded `SPIF_WriteConfigData()` with `if (W25Q64_IsReady())`. With no SPI flash present on the board, this always returned false, silently skipping the save.
 
 **Resolution:**
 ```c
@@ -454,7 +461,7 @@ HardFault_Handler
 | Alarm History | 805 B | 26 | ~22 ms | ~520 ms |
 | **Total (5 domains)** | | **45** | **~39 ms** | **~900 ms** |
 
-EEPROM writes are ~23× slower due to the 10 ms page write cycle. This is acceptable for normal operation but impacts brownout protection.
+EEPROM writes are ~23× slower due to the 10 ms page write cycle. This is acceptable for normal operation (saves occur on parameter changes, not in hot loops) but impacts brownout protection where the available time window is constrained by bulk capacitor hold-up time.
 
 ### 6.2 Brownout Mitigation Strategy
 
@@ -469,19 +476,21 @@ The callback automatically prioritizes based on available time remaining.
 
 ---
 
-## Part 7: What Remains Unchanged
+## Part 7: Abstraction Boundary — What Remains Unchanged
 
-The following subsystems require **zero modification** regardless of `EEPROM_SECONDRY_MEMORY`:
+A key design goal was ensuring the driver swap remained invisible to all upstream code. The following subsystems required **zero modification**:
 
-| Subsystem | Reason |
+| Subsystem | Why It's Unaffected |
 |-----------|--------|
 | **BKPSRAM Logic** | On-chip memory, no external dependency |
 | **Checksum Algorithm** | Operates on byte buffers, device-agnostic |
 | **Retry Logic** | Same 3-attempt, 10 ms delay pattern |
 | **Default Fallback** | `InitializeEnergyDefaults()`, etc. |
 | **Brownout Callback** | Calls same `SPIF_Write*` functions |
-| **All Callers** | `hour_meter.c`, `di_counter.c`, `alarm_manager.c`, `config_handler.c`, `config_ui.c`, `EM.c`, `freertos.c` |
+| **All Application Callers** | `hour_meter.c`, `di_counter.c`, `alarm_manager.c`, `config_handler.c`, `EM.c`, `freertos.c` |
 | **W25Q64 Driver** | Remains available when macro = 0 |
+
+This validates the layered architecture — the storage abstraction layer successfully isolates hardware specifics from application logic.
 
 ---
 
@@ -534,18 +543,16 @@ The following subsystems require **zero modification** regardless of `EEPROM_SEC
 
 ### Switching Storage Backend
 
-Edit `Core/Inc/Device_SKU.h` line 509:
+Toggle the macro and rebuild — no other changes required:
 
 ```c
 #define EEPROM_SECONDRY_MEMORY (1)  // AT24C32E EEPROM
 #define EEPROM_SECONDRY_MEMORY (0)  // W25Q64FV SPI Flash
 ```
 
-Rebuild project. No other changes required.
-
 ### Selftest Debug Procedure
 
-1. Set breakpoint at `(void)eeprom_ok;` in `freertos.c` line 247
+1. Set breakpoint at `(void)eeprom_ok;` after `AT24C32_SelfTest()` returns
 2. Run to breakpoint
 3. Inspect `eeprom_ok` in debugger:
    - `true` = All 4 tests passed
@@ -567,11 +574,15 @@ Rebuild project. No other changes required.
 
 2. **Use HAL_Delay() in drivers that may run before RTOS** — FreeRTOS delay functions require the scheduler; HAL delay works universally.
 
-3. **Page boundary handling is non-negotiable for EEPROM** — Unlike flash which has sector granularity, EEPROM page wrap corrupts data silently.
+3. **Page boundary handling is non-negotiable for EEPROM** — Unlike flash which has sector granularity, EEPROM page wrap corrupts data silently. The address counter wraps to the beginning of the current page, overwriting earlier bytes with no error indication.
 
 4. **Compile-time switches enable safe A/B testing** — The dual-path approach allowed validation without breaking the production SPI flash path.
 
 5. **Reserve a test region in EEPROM** — The last 128 bytes (`0x0F80–0x0FFF`) provide a safe sandbox for selftest without touching production data.
+
+6. **Compile-time abstraction pays dividends** — A single `#define` switch enables safe rollback to the original storage backend, which proved invaluable during bring-up when hardware issues needed isolation from software bugs.
+
+7. **Dual-copy redundancy is cheap insurance** — With 29% EEPROM headroom remaining, the cost of storing every data domain twice is minimal compared to the resilience gained against partial-write corruption during power loss.
 
 ---
 
